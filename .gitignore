@@ -1,3 +1,7 @@
 .venv
 /dataset
-
+__pycache__/
+*.env
+/runs
+output.png
+comparison.png

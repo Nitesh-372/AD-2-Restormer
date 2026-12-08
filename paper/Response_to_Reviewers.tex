@@ -1,0 +1,79 @@
+\documentclass[11pt]{article}
+\usepackage[T1]{fontenc}
+\usepackage{mathptmx}
+\usepackage[margin=1in]{geometry}
+\usepackage{xcolor,array,booktabs}
+\setlength{\parindent}{0pt}\setlength{\parskip}{5pt}
+\newcommand{\comment}[2]{\par\medskip\textbf{Comment #1.} \textit{#2}\par}
+\newcommand{\resp}{\textbf{Response.} }
+\newcommand{\where}[1]{\textbf{Location:} #1.\par}
+\begin{document}
+\begin{center}
+{\Large\bfseries Response to Reviewers}\\[4pt]
+Paper ID: ICRFCS-442\\
+AD\textsuperscript{2}-Restormer: Compact Degradation-Aware Transformer for Adverse-Weather Image Restoration
+\end{center}
+
+We thank the reviewers for their careful comments. Every comment is answered below, and new or revised text, tables, and figures appear in \textcolor{blue}{blue} in the highlighted manuscript. Section, table, and figure numbers refer to the revised version.
+
+To address the comments, we evaluated the saved checkpoint in every inference mode with three additional metrics, built a scene-disjoint split, and trained four matched model variants. The matched runs use one random seed and a short schedule, and we describe them as preliminary throughout.
+
+\section*{Reviewer 1}
+
+\comment{1}{Justify using global average pooling for degradation representation when different weather degradations may occur in different image regions.}
+\resp We now state that the pooled descriptor cannot locate a degradation, and explain why we keep it: local artifacts are handled by parts of the network that preserve spatial information, and pooling adds no parameters and works for any image size. We also tested two regional alternatives. Computing one descriptor per tile changed PSNR by 0.002~dB, and retraining with a spatial descriptor changed it by $-0.03$~dB. Neither helped, although the second test has limitations that we state.
+\where{Sections III-B, V-A, and V-D}
+
+\comment{2}{Clarify how the training pipeline handles images with different spatial dimensions when computing the Fourier-based reconstruction loss.}
+\resp The Fourier loss is always computed on paired $128\times128$ crops taken at the same location, so every transform has the same size. Images smaller than the crop are first enlarged with their aspect ratio preserved. The transform is now orthonormal, which compensates for the growth of FFT magnitudes with crop size. The formula is given in Eq.~(15).
+\where{Section III-F}
+
+\comment{3}{Validate native-resolution and tiled inference modes, since the reported restoration results exclusively rely on resized inference.}
+\resp Both modes are now evaluated on all 500 test pairs. With the same weights, PSNR/SSIM rises from 23.23~dB/0.7191 (resized) to 27.63~dB/0.8765 (native) and 27.81~dB/0.8790 (tiled). Latency and memory are reported for each mode.
+\where{Sections V-A and V-G; Tables V and VII; Figs.\ 3 and 4}
+
+\comment{4}{Authors should resolve the uniform-window SSIM loss used during training with the Gaussian-window SSIM metric used during evaluation.}
+\resp Resolved. The new training runs and the evaluation share one Gaussian-window implementation. For the saved checkpoint, which cannot be changed retrospectively, we report both definitions: native SSIM is 0.8765 (Gaussian) and 0.8802 (uniform), and the two rank images almost identically (Spearman correlation 0.987).
+\where{Sections III-F and V-C}
+
+\comment{5}{Evaluate the impact of square resizing on nonsquare images, as changing aspect ratios can distort structures and degrade restoration fidelity.}
+\resp We compared square resizing with aspect-preserving resizing at about the same pixel count, which isolates the distortion. The results are nearly equal (23.23 versus 23.16~dB). Increasing the pixel count gives 24.23~dB, and native resolution gives 27.63~dB. The main cause of the loss is therefore low resolution rather than aspect distortion, at least for the 4:3 and 3:2 images that dominate our test set.
+\where{Section V-B; Table V}
+
+\comment{6}{Table 11 should be removed from the Conclusion section and relocated to the appropriate section. Figure 1 should be revised and updated to improve its overall quality, clarity, and presentation.}
+\resp The table now appears with the limitations in Section V-I and shows the status of each study. Figure 1 has been redrawn as vector graphics with a U-shaped layout, color coding, and a legend. The module diagrams are consolidated in Fig.\ 2. The figure of the old training pipeline, the evaluation flowchart, and the bar chart were removed because text and tables now cover them.
+\where{Section V-I; Table XI; Figs.\ 1 and 2}
+
+\comment{7}{Combine the Conclusion and Future work sections into a single cohesive paragraph to maintain proper structural flow.}
+\resp Done. Section VI, ``Conclusion and Future Work,'' is a single paragraph.
+\where{Section VI}
+
+\comment{8}{The manuscript would benefit from minor English language editing to improve clarity and readability.}
+\resp The manuscript has been edited for clarity, and long or repeated passages have been shortened. Deleted text and minor wording changes are not marked in blue.
+\where{Throughout}
+
+\section*{Reviewer 2}
+
+\comment{1}{The degradation descriptor should be enhanced to capture spatially varying weather conditions that cannot be represented by global average pooling.}
+\resp We implemented and trained a spatial descriptor, which predicts a separate scale and shift for each $32\times32$-pixel cell with no added parameters. It did not improve on the global descriptor (25.45 versus 25.48~dB), so we keep the simpler design. We note that the short schedule and small training crops may have limited this variant.
+\where{Sections III-B and V-D; Table VI}
+
+\comment{2}{The FiLM conditioning mechanism should be compared with alternative adaptive feature modulation techniques to establish its effectiveness.}
+\resp This comment is partly addressed. We trained spatially varying FiLM and unconditioned networks as alternatives, and tested scale-only and shift-only modulation at inference. On the saved checkpoint, scale-only modulation costs 0.19~dB and shift-only costs 0.80~dB, so scaling carries most of the effect. We did not retrain other methods, such as conditional normalization or feature concatenation. The manuscript states that FiLM's effectiveness relative to them is still open.
+\where{Sections V-D and V-E; Tables VI and VIII}
+
+\comment{3}{The model should be evaluated using native and tiled inference modes to avoid information loss caused by square resizing.}
+\resp Done; please see our response to Reviewer 1, Comment 3. Native inference improves PSNR on all 500 test images, compared with 418 for square resizing, and native results are now the main results of the paper.
+\where{Section V-A; Tables V and VII}
+
+\comment{4}{The proposed architecture requires matched retraining experiments to isolate the contribution of degradation conditioning from model capacity.}
+\resp We trained the conditioned model, an unconditioned model, and an unconditioned model widened to the same parameter count, using the same data, schedule, and seed. The conditioned model scores 0.38~dB above the widened model, and widening alone did not help. However, disabling FiLM in the retrained model changes PSNR by only 0.001~dB. The gap therefore cannot be credited to modulation at inference; it may reflect the auxiliary loss or run-to-run variation. We report this openly and no longer present conditioning as a proven benefit. Multiple seeds and a longer schedule are listed as future work.
+\where{Sections IV-B and V-D; Tables IV and VI}
+
+\comment{5}{The restoration performance should be evaluated using additional perceptual metrics to assess fine-detail preservation beyond PSNR and SSIM.}
+\resp We added LPIPS, DISTS, and a Sobel edge error. Relative to the degraded input, native inference improves LPIPS from 0.3465 to 0.1144, DISTS from 0.2260 to 0.0926, and edge error from 0.1170 to 0.0671. These metrics also show that square resizing loses fine detail.
+\where{Sections IV-D and V-A; Table V}
+
+\section*{Additional correction}
+While building the new split, we found that 182 test images share a scene with the saved checkpoint's original training split; the submitted version reported only the 124 pixel-identical matches. The corrected count is given in the abstract and Section IV-A. On the 318 test images with no detected overlap, native inference still gains 7.44~dB over the input.
+\end{document}

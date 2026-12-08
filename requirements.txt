@@ -1,0 +1,9 @@
+torch>=2.5
+torchvision
+opencv-python
+numpy
+scipy
+lpips
+DISTS-pytorch
+pytest
+tqdm

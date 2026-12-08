@@ -1,187 +1,196 @@
-import os
-import time
+"""Train one variant with a fixed, fully logged protocol. Re-run the same command to resume.
+
+    python train.py --variant film --seed 0 --steps 20000
+Writes runs/<variant>_s<seed>/{args.json, log.csv, last.pt, best.pt}. Never touches model*.pth.
+"""
+import argparse
+import copy
+import csv
+import hashlib
+import json
 import math
+import os
+import random
+import time
+from collections import Counter
+
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
-from dataset import WeatherDataset
-from model import AD2Restormer
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from tqdm import tqdm
 
-# -------------------
-# LOSS FUNCTIONS
-# -------------------
-class CharbonnierLoss(nn.Module):
-    """Charbonnier Loss (Smooth L1 Loss variant for Image Restoration)."""
-    def __init__(self, eps=1e-3):
-        super().__init__()
-        self.eps = eps
+from dataset import DEFAULT_DATA, SOURCES, WeatherDataset, source_of
+from metrics import RestorationLoss, psnr, ssim_gaussian
+from model import build_model, count_params
 
-    def forward(self, x, y):
-        diff = x - y
-        loss = torch.sqrt(diff * diff + self.eps * self.eps)
-        return torch.mean(loss)
+VARIANTS = ("film", "film_noaux", "none", "none_wide", "spatial", "ungated", "cln", "concat", "scale", "shift")
 
-class EdgeLoss(nn.Module):
-    """Sobel Edge-Preserving Supervision Loss."""
-    def __init__(self, device="cpu"):
-        super().__init__()
-        sobel_x = torch.tensor([[-1, 0, 1], [-2, 0, 2], [-1, 0, 1]], dtype=torch.float32).unsqueeze(0).unsqueeze(0).to(device)
-        sobel_y = torch.tensor([[-1, -2, -1], [0, 0, 0], [1, 2, 1]], dtype=torch.float32).unsqueeze(0).unsqueeze(0).to(device)
-        self.sobel_x = sobel_x.repeat(3, 1, 1, 1)
-        self.sobel_y = sobel_y.repeat(3, 1, 1, 1)
 
-    def forward(self, x, y):
-        grad_x_pred = F.conv2d(x, self.sobel_x, padding=1, groups=3)
-        grad_y_pred = F.conv2d(x, self.sobel_y, padding=1, groups=3)
-        grad_x_gt = F.conv2d(y, self.sobel_x, padding=1, groups=3)
-        grad_y_gt = F.conv2d(y, self.sobel_y, padding=1, groups=3)
+def get_args(argv=None):
+    p = argparse.ArgumentParser()
+    p.add_argument("--variant", choices=VARIANTS, default="film")
+    p.add_argument("--seed", type=int, default=0)
+    p.add_argument("--steps", type=int, default=20000)
+    p.add_argument("--batch", type=int, default=6)
+    p.add_argument("--crop", type=int, default=128)
+    p.add_argument("--lr", type=float, default=3e-4)
+    p.add_argument("--min-lr", type=float, default=1e-6)
+    p.add_argument("--warmup", type=int, default=500)
+    p.add_argument("--aux", type=float, default=0.02, help="weight of the source-classification loss")
+    p.add_argument("--ema", type=float, default=0.999)
+    p.add_argument("--val-every", type=int, default=1000)
+    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--data", default=DEFAULT_DATA)
+    p.add_argument("--manifest", default="splits/scene_disjoint.json")
+    p.add_argument("--out", help="default runs/<variant>_s<seed>")
+    return p.parse_args(argv)
 
-        loss_x = F.l1_loss(grad_x_pred, grad_x_gt)
-        loss_y = F.l1_loss(grad_y_pred, grad_y_gt)
-        return loss_x + loss_y
 
-class FFTLoss(nn.Module):
-    """Frequency Domain (FFT) Loss."""
-    def forward(self, x, y):
-        fft_x = torch.fft.rfft2(x, norm="backward")
-        fft_y = torch.fft.rfft2(y, norm="backward")
-        return F.l1_loss(torch.abs(fft_x), torch.abs(fft_y))
+def save(obj, path):
+    torch.save(obj, path + ".tmp")
+    os.replace(path + ".tmp", path)
 
-class SSIMLoss(nn.Module):
-    """Differentiable Structural Similarity (SSIM) Loss."""
-    def __init__(self, window_size=11):
-        super().__init__()
-        self.window_size = window_size
 
-    def forward(self, img1, img2):
-        c1 = 0.01 ** 2
-        c2 = 0.03 ** 2
-        pad = self.window_size // 2
+@torch.inference_mode()
+def validate(model, loader, device):
+    """Per-image PSNR/SSIM on native-scale 256x256 centre crops."""
+    model.eval()
+    ps, ss, src = [], [], []
+    for x, y, s in loader:
+        with torch.amp.autocast(device, enabled=device == "cuda"):
+            o = model(x.to(device))[0]
+        o = o.float().clamp(0, 1)
+        y = y.to(device)
+        ps += psnr(o, y).tolist()
+        ss += ssim_gaussian(o, y).tolist()
+        src += s.tolist()
+    by = {SOURCES[k]: sum(p for p, s in zip(ps, src) if s == k) / max(src.count(k), 1) for k in range(len(SOURCES))}
+    return sum(ps) / len(ps), sum(ss) / len(ss), by
 
-        mu1 = F.avg_pool2d(img1, self.window_size, stride=1, padding=pad)
-        mu2 = F.avg_pool2d(img2, self.window_size, stride=1, padding=pad)
 
-        mu1_sq = mu1.pow(2)
-        mu2_sq = mu2.pow(2)
-        mu1_mu2 = mu1 * mu2
-
-        sigma1_sq = F.avg_pool2d(img1 * img1, self.window_size, stride=1, padding=pad) - mu1_sq
-        sigma2_sq = F.avg_pool2d(img2 * img2, self.window_size, stride=1, padding=pad) - mu2_sq
-        sigma12 = F.avg_pool2d(img1 * img2, self.window_size, stride=1, padding=pad) - mu1_mu2
-
-        ssim_map = ((2 * mu1_mu2 + c1) * (2 * sigma12 + c2)) / ((mu1_sq + mu2_sq + c1) * (sigma1_sq + sigma2_sq + c2))
-        return 1.0 - ssim_map.mean()
-
-def calculate_psnr(img1, img2):
-    """Calculate Peak Signal-to-Noise Ratio (PSNR)."""
-    mse = torch.mean((img1 - img2) ** 2)
-    if mse == 0:
-        return 100.0
-    return 20 * math.log10(1.0 / math.sqrt(mse.item()))
-
-# -------------------
-# MAIN TRAINING PIPELINE
-# -------------------
-def train():
+def train(a):
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    print(f"Using Device: {device}")
-    if device == "cuda":
-        print(f"GPU: {torch.cuda.get_device_name(0)}")
+    out = a.out or os.path.join("runs", f"{a.variant}_s{a.seed}")
+    os.makedirs(out, exist_ok=True)
+    random.seed(a.seed)
+    torch.manual_seed(a.seed)
 
-    # Dataset & Loaders
-    train_dataset = WeatherDataset("dataset/train/input", "dataset/train/target", image_size=128, is_train=True)
-    val_dataset = WeatherDataset("dataset/val/input", "dataset/val/target", image_size=256, is_train=False)
+    model, cfg = build_model(a.variant, num_degradations=len(SOURCES))
+    model.to(device)
+    ema = copy.deepcopy(model).eval().requires_grad_(False)
+    gates = [q for n, q in model.named_parameters() if n.endswith("gamma_bias")]
+    gate_ids = set(map(id, gates))
+    opt = torch.optim.AdamW([
+        {"params": [q for q in model.parameters() if id(q) not in gate_ids], "weight_decay": 1e-4},
+        {"params": gates, "weight_decay": 0.0}] if gates else model.parameters(), lr=a.lr, weight_decay=1e-4)
+    scaler = torch.amp.GradScaler(device, enabled=device == "cuda")
+    crit = RestorationLoss()
+    use_aux = a.variant != "film_noaux" and cfg["conditioning"] != "none"
 
-    # Multi-worker DataLoader with pin_memory to eliminate CPU bottlenecks
-    num_workers = 2 if os.name == 'nt' else 4
-    train_loader = DataLoader(train_dataset, batch_size=4, shuffle=True, num_workers=num_workers, pin_memory=(device == "cuda"))
-    val_loader = DataLoader(val_dataset, batch_size=4, shuffle=False, num_workers=num_workers, pin_memory=(device == "cuda"))
+    # These must not change between sessions of one run.
+    settings = {k: v for k, v in vars(a).items() if k not in ("workers", "data", "out")}
+    settings["manifest_sha256"] = hashlib.sha256(open(a.manifest, "rb").read()).hexdigest()
+    step, best, last = 0, 0.0, os.path.join(out, "last.pt")
+    if os.path.exists(last):
+        c = torch.load(last, map_location=device, weights_only=True)
+        if c["settings"] != settings:
+            diff = {k: (c["settings"].get(k), v) for k, v in settings.items() if c["settings"].get(k) != v}
+            raise SystemExit(f"{out} was trained with different settings {diff}; use another --out")
+        model.load_state_dict(c["model"])
+        ema.load_state_dict(c["ema"])
+        opt.load_state_dict(c["opt"])
+        scaler.load_state_dict(c["scaler"])
+        step, best = c["step"], c["best"]
+        print(f"resuming at step {step}")
+    if step >= a.steps:
+        print(f"{out}: already complete")
+        return out
+    with open(os.path.join(out, "args.json"), "w") as f:
+        json.dump(dict(settings, config=cfg, parameters=count_params(model), torch=torch.__version__,
+                       device=torch.cuda.get_device_name(0) if device == "cuda" else "cpu"), f, indent=1)
 
-    # Initialize AD2Restormer Model
-    model = AD2Restormer(dim=48, num_blocks=[2, 2, 2]).to(device)
+    tr = WeatherDataset(a.manifest, "train", a.data, a.crop, True)
+    va = WeatherDataset(a.manifest, "val", a.data, 256, False)
+    n = Counter(map(source_of, tr.files))
+    weights = [n[source_of(f)] ** -0.5 for f in tr.files]      # softened source balancing
+    # Data order and crops depend only on seed and step, so all variants see the same stream.
+    gen = torch.Generator().manual_seed(a.seed * 100003 + step)
+    loader = DataLoader(tr, a.batch, num_workers=a.workers, pin_memory=device == "cuda", drop_last=True,
+                        generator=torch.Generator().manual_seed(a.seed * 100003 + step + 1),
+                        sampler=WeightedRandomSampler(weights, (a.steps - step) * a.batch, generator=gen))
+    vloader = DataLoader(va, 1, num_workers=min(a.workers, 2))
 
-    epochs = 60
-
-    # Optimizer & Scheduler
-    optimizer = torch.optim.AdamW(model.parameters(), lr=2e-4, weight_decay=1e-4)
-    scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
-
-    # Loss Functions
-    charbonnier_loss = CharbonnierLoss().to(device)
-    edge_loss = EdgeLoss(device=device)
-    fft_loss = FFTLoss().to(device)
-    ssim_loss = SSIMLoss().to(device)
-
-    scaler = torch.amp.GradScaler('cuda', enabled=(device == "cuda"))
-
-    best_psnr = 0.0
-
-    for epoch in range(epochs):
-        start_time = time.time()
+    log_path = os.path.join(out, "log.csv")
+    acc, bad, t0 = Counter(), 0, time.time()
+    epochs = a.steps * a.batch / len(tr)        # one epoch = as many crops as there are training images
+    bar = tqdm(total=a.steps, initial=step, unit="step", dynamic_ncols=True, smoothing=0.05, mininterval=1,
+               desc=f"{a.variant} s{a.seed} epoch {step * a.batch / len(tr):.1f}/{epochs:.1f}")
+    for x, y, s in loader:
         model.train()
-        running_loss = 0.0
-
-        print(f"\n--- Epoch {epoch + 1}/{epochs} ---")
-        for i, (inp, tar) in enumerate(tqdm(train_loader, desc="Training")):
-            inp, tar = inp.to(device), tar.to(device)
-
-            optimizer.zero_grad()
-
-            with torch.amp.autocast('cuda', enabled=(device == "cuda")):
-                pred, deg_logits, _ = model(inp)
-                
-                # Combined Loss
-                l_charb = charbonnier_loss(pred, tar)
-                l_edge = edge_loss(pred, tar)
-                l_fft = fft_loss(pred, tar)
-                l_ssim = ssim_loss(pred, tar)
-                
-                loss = l_charb + 0.05 * l_edge + 0.1 * l_fft + 0.2 * l_ssim
-
-            scaler.scale(loss).backward()
-            scaler.step(optimizer)
-            scaler.update()
-
-            running_loss += loss.item() * inp.size(0)
-
-            if (i + 1) % 100 == 0:
-                print(f"Step [{i+1}/{len(train_loader)}] | Total Loss: {loss.item():.4f} (Charb: {l_charb.item():.4f}, Edge: {l_edge.item():.4f}, FFT: {l_fft.item():.4f}, SSIM: {l_ssim.item():.4f})")
-
-        train_loss = running_loss / len(train_loader.dataset)
-        scheduler.step()
-
-        # Validation Phase
-        model.eval()
-        val_psnr = 0.0
-        val_loss = 0.0
-
+        cos = max(0.0, step - a.warmup) / max(1, a.steps - a.warmup)
+        lr = a.lr * (step + 1) / a.warmup if step < a.warmup else \
+            a.min_lr + (a.lr - a.min_lr) * 0.5 * (1 + math.cos(math.pi * cos))
+        for g in opt.param_groups:
+            g["lr"] = lr
+        x, y, s = (t.to(device, non_blocking=True) for t in (x, y, s))
+        opt.zero_grad(set_to_none=True)
+        with torch.amp.autocast(device, enabled=device == "cuda"):
+            pred, logits, _ = model(x)
+        loss, parts = crit(pred, y)
+        if use_aux:
+            parts["aux"] = F.cross_entropy(logits.float(), s)
+            loss = loss + a.aux * parts["aux"]
+        if not torch.isfinite(loss):
+            bad += 1
+            if bad > 20:
+                raise RuntimeError("loss is repeatedly non-finite")
+        scaler.scale(loss).backward()
+        scaler.unscale_(opt)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+        scaler.step(opt)
+        scaler.update()
+        step += 1
+        d = min(a.ema, (1 + step) / (10 + step))
         with torch.no_grad():
-            for inp, tar in tqdm(val_loader, desc="Evaluating"):
-                inp, tar = inp.to(device), tar.to(device)
-                with torch.amp.autocast('cuda', enabled=(device == "cuda")):
-                    pred, _, _ = model(inp)
-                    l_charb = charbonnier_loss(pred, tar)
-                    val_loss += l_charb.item() * inp.size(0)
+            torch._foreach_lerp_(list(ema.parameters()), list(model.parameters()), 1 - d)
+        acc.update({k: v.detach() for k, v in parts.items()})
+        acc["n"] += 1
+        bar.update()
+        if step % 10 == 0:
+            bar.set_description(f"{a.variant} s{a.seed} epoch {step * a.batch / len(tr):.1f}/{epochs:.1f}", refresh=False)
+            bar.set_postfix(loss=f"{loss.item():.4f}", best=f"{best:.2f}dB", refresh=False)
 
-                # Measure PSNR
-                val_psnr += calculate_psnr(pred, tar) * inp.size(0)
+        if step % a.val_every == 0 or step == a.steps:
+            del pred, logits, loss, parts            # free the 4 GB GPU before validating
+            opt.zero_grad(set_to_none=True)
+            if device == "cuda":
+                torch.cuda.empty_cache()
+            bar.set_postfix_str("validating...")
+            vp, vs, by = validate(ema, vloader, device)
+            if device == "cuda":
+                torch.cuda.empty_cache()
+            row = dict(step=step, lr=lr, seconds=round(time.time() - t0, 1), val_psnr=vp, val_ssim=vs,
+                       **{f"val_{k}": v for k, v in by.items()},
+                       **{k: float(v) / acc["n"] for k, v in acc.items() if k != "n"},
+                       gates=" ".join(f"{float(g):.4f}" for g in gates))
+            new = not os.path.exists(log_path)
+            with open(log_path, "a", newline="") as f:
+                w = csv.DictWriter(f, list(row))
+                if new:
+                    w.writeheader()
+                w.writerow(row)
+            bar.write(f"{a.variant} s{a.seed} {step}/{a.steps}  val PSNR {vp:.3f} SSIM {vs:.4f}  "
+                  f"({row['seconds']:.0f}s)  gates [{row['gates']}]")
+            acc, t0 = Counter(), time.time()
+            if vp > best:
+                best = vp
+                save(dict(ema=ema.state_dict(), config=cfg, step=step, val_psnr=vp, settings=settings),
+                     os.path.join(out, "best.pt"))
+            save(dict(model=model.state_dict(), ema=ema.state_dict(), opt=opt.state_dict(), scaler=scaler.state_dict(),
+                      step=step, best=best, settings=settings), last)
+    bar.close()
+    return out
 
-        val_loss /= len(val_loader.dataset)
-        val_psnr /= len(val_loader.dataset)
-        elapsed_time = time.time() - start_time
-
-        print(f"Epoch {epoch+1} Completed in {elapsed_time:.2f}s | Train Loss: {train_loss:.4f} | Val Loss: {val_loss:.4f} | Val PSNR: {val_psnr:.2f} dB")
-
-        # Save model
-        torch.save(model.state_dict(), "model.pth")
-        print(" latest Model state saved to model.pth")
-        # Save best model based on validation PSNR
-        if val_psnr > best_psnr:
-           best_psnr = val_psnr
-           torch.save(model.state_dict(), "model_best.pth")
-           print(f"Best model saved to model_best.pth with PSNR: {best_psnr:.2f} dB")
 
 if __name__ == "__main__":
-    train()
+    train(get_args())

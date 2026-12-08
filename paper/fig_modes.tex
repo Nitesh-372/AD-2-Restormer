@@ -1,0 +1,9 @@
+\begin{tikzpicture}[x=1cm,y=1cm,font=\scriptsize,>={Stealth[length=1.5mm]},
+ b/.style={draw=black!75,fill=blue!7,rounded corners=1.2pt,align=center,minimum height=7.5mm,inner sep=2.5pt},l/.style={->,line width=.6pt}]
+\foreach \y/\n/\x/\p/\q in {0/Resized/{Resize to\\$256{\times}256$}/{Network}/{Clip to 8 bits,\\resize back},
+ -.98/Native/{Reflect-pad to\\multiple of 8}/{Network}/{Crop padding,\\clip to 8 bits},
+ -1.96/Tiled/{$256{\times}256$ tiles,\\32\,px overlap}/{Network\\per tile}/{Weighted blend,\\clip to 8 bits}}{
+\node[anchor=west] at (0,\y){\textbf{\n}};
+\node[b,minimum width=2.1cm](a) at (2.35,\y){\x};\node[b,minimum width=1.4cm](c) at (4.75,\y){\p};\node[b,minimum width=2.1cm](d) at (7.2,\y){\q};
+\draw[l](a)--(c);\draw[l](c)--(d);}
+\end{tikzpicture}

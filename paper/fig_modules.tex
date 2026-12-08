@@ -1,0 +1,40 @@
+\begin{tikzpicture}[x=1cm,y=1cm,font=\footnotesize,>={Stealth[length=1.6mm]},
+ b/.style={draw=black!75,fill=blue!7,rounded corners=1.2pt,align=center,minimum height=7.5mm,inner sep=2.5pt},
+ f/.style={b,fill=green!14,draw=green!40!black}, a/.style={b,fill=orange!16,draw=orange!70!black},
+ o/.style={circle,draw,inner sep=.6pt,line width=.6pt,minimum size=4mm}, l/.style={->,line width=.6pt}]
+% (a)
+\node[anchor=west] at (0,1.0){\textbf{(a) Gated FiLM adapter}};
+\node(F) at (.25,0){$F_s$};
+\node[o](m) at (1.75,0){$\odot$};\node[o](p) at (3.0,0){$+$};\node[o](g) at (4.2,0){$\times$};\node[o](q) at (5.3,0){$+$};
+\node(O) at (6.1,0){$F'_s$};
+\node(td) at (.25,-1.5){$t_d$};
+\node[f](ml) at (2.0,-1.5){Linear, LeakyReLU};
+\node(al) at (4.2,-1.0){$\alpha_s$};
+\draw[l](F)--(m);\draw[l](m)--(p);\draw[l](p)--(g);\draw[l](g)--(q);\draw[l](q)--(O);
+\draw[l](td)--(ml);\draw[l](ml.north-|m)--node[left]{$\gamma_s$}(m);\draw[l](ml.north-|p)--node[right]{$\beta_s$}(p);
+\draw[l](al)--(g);
+\draw[l](.75,0)|-(1.5,.6)-|(q.north);
+% (b)
+\begin{scope}[shift={(6.9,0)}]
+\node[anchor=west] at (-.1,1.0){\textbf{(b) Restormer block}~\cite{restormer}};
+\node(F) at (.1,0){$F$};
+\node[b](n1) at (1.15,0){LN};\node[b](md) at (2.4,0){MDTA};\node[o](p1) at (3.45,0){$+$};
+\draw[l](F)--(n1);\draw[l](n1)--(md);\draw[l](md)--(p1);
+\draw[l](.5,0)|-(1,.6)-|(p1.north);
+\node(O) at (.1,-1.5){$F'$};
+\node[b](n2) at (3.45,-.0-1.5){LN};\node[b](gd) at (2.25,-1.5){GDFN};\node[o](p2) at (1.1,-1.5){$+$};
+\draw[l](p1)--node[right,pos=.35]{$U$}(n2);\draw[l](n2)--(gd);\draw[l](gd)--(p2);\draw[l](p2)--(O);
+\draw[l](3.45,-.85)-|(p2.north);
+\end{scope}
+% (c)
+\begin{scope}[shift={(11.4,0)}]
+\node[anchor=west] at (-.1,1.0){\textbf{(c) Channel--spatial bottleneck attention}};
+\node(F) at (.2,0){$F^{(3)}$};
+\node[o](m1) at (3.0,0){$\odot$};\node[o](m2) at (5.75,0){$\odot$};\node(O) at (6.5,0){$B$};
+\node[a](c) at (1.55,-1.5){GAP, Conv, ReLU,\\Conv, sigmoid};
+\node[a](s) at (4.75,-1.5){mean$_c$; max$_c$,\\Conv $7{\times}7$, sigmoid};
+\draw[l](F)--(m1);\draw[l](m1)--node[above,pos=.35]{$F_c$}(m2);\draw[l](m2)--(O);
+\draw[l](.8,0)--(.8,0|-c.north);\draw[l](c.east)-|node[pos=.7,right]{$M_c$}(m1);
+\draw[l](4.3,0)--(4.3,0|-s.north);\draw[l](5.75,0|-s.north)--node[pos=.4,right]{$M_s$}(m2);
+\end{scope}
+\end{tikzpicture}

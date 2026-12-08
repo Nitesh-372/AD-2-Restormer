@@ -1,0 +1,459 @@
+\usepackage[T1]{fontenc}
+\usepackage{mathptmx}
+\usepackage{amsmath,amssymb,cite,graphicx,booktabs,array,url,tikz,microtype}
+\usetikzlibrary{arrows.meta}
+\graphicspath{{figures/}}
+\newcommand{\rev}[1]{\leavevmode{\color{revcolor}#1}}
+\newcommand{\revon}{\color{revcolor}}
+\newcommand{\model}{AD\textsuperscript{2}-Restormer}
+\newcommand{\LReLU}{\operatorname{LReLU}}
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\renewcommand{\topfraction}{.95}\renewcommand{\dbltopfraction}{.95}\renewcommand{\textfraction}{.04}
+\renewcommand{\floatpagefraction}{.85}\renewcommand{\dblfloatpagefraction}{.85}\setcounter{dbltopnumber}{3}\setcounter{topnumber}{3}\setcounter{totalnumber}{5}
+\begin{document}
+\title{\model{}: Compact Degradation-Aware Transformer for Adverse-Weather Image Restoration}
+\author{\IEEEauthorblockN{Nitesh Gupta, Pulkit Sardana, Rishi Chaudhari, Shubham Kumar, and Indu K. S.}
+\IEEEauthorblockA{Department of Computer Science and Engineering\\
+R V Institute of Technology and Management, Bengaluru, India\\
+niteshgupta429qweds@gmail.com, pulkitsardana0@gmail.com, chrishi2004@gmail.com,\\
+shubhamk\_23bcs260.rvitm@rvei.edu.in, induks.rvitm@rvei.edu.in}}
+\maketitle
+
+\begin{abstract}
+Weather artifacts are difficult to remove without also weakening the edges and textures that identify a scene. We examine \model{}, a small Restormer-derived encoder--decoder that conditions its features on a learned 64-dimensional image descriptor. Three gated feature-wise linear modulation (FiLM) adapters supply the conditioning, and a channel--spatial attention module processes the bottleneck features. The balanced configuration has 2.10~million parameters and an estimated 27.06~billion multiply--accumulate operations at $256\times256$. \rev{On 500 local degraded/clean pairs, a saved checkpoint applied at native resolution raises the mean peak signal-to-noise ratio (PSNR) from 19.32 to 27.63~dB and structural similarity (SSIM) from 0.6955 to 0.8765, and lowers the LPIPS perceptual distance from 0.3465 to 0.1144. Square-resized inference with the same weights reaches only 23.23~dB. Because 182 test images share scenes with the checkpoint's training split, we also retrain four variants on a scene-disjoint split under one protocol. In these preliminary, single-seed runs, the conditioned model scores 0.38~dB above a parameter-matched unconditioned model, but disabling its FiLM path changes PSNR by less than 0.01~dB. A benefit from conditioning therefore remains unproven. A spatially varying descriptor gives no further gain. Native inference on a $720\times480$ image takes 424.5~ms in FP32 on an RTX 3050 Laptop GPU, compared with 82.7~ms for resized inference.}
+\end{abstract}
+\begin{IEEEkeywords}
+Image restoration, adverse weather, Restormer, degradation conditioning, feature-wise linear modulation, \rev{perceptual evaluation}.
+\end{IEEEkeywords}
+
+\section{Introduction}
+Rain, snow, and haze interfere with image formation in different ways. Rain commonly appears as narrow, semi-transparent streaks. Snow may cover larger parts of an object, while haze reduces contrast through depth-dependent scattering. A restoration rule that removes one artifact can damage useful content in another image: fine rain streaks and thin scene edges, for example, may have similar local structure. A system intended for several weather conditions must therefore balance artifact suppression against preservation of detail.
+
+One solution is to deploy a different network for each degradation. That approach introduces a separate recognition or selection problem at inference. Unified models instead share a reconstruction backbone while adapting its processing to the input. Earlier work has used weather queries~\cite{transweather}, attention designs~\cite{tanet,histoformer}, learned degradation embeddings~\cite{airnet}, prompt components~\cite{promptir,cyclicprompt}, expert routing~\cite{moerl}, and hypernetwork-based feature adaptation~\cite{mwformer}. For applications with constrained memory and compute, the size of the adaptation mechanism matters alongside restoration accuracy.
+
+Restormer's multi-DConv head transposed attention (MDTA) avoids the quadratic spatial-attention map, and its gated depthwise-convolutional feed-forward network (GDFN) is well suited to image features~\cite{restormer}. This motivated us to examine a smaller, three-level backbone with a lightweight degradation path. A pair of convolutions maps the degraded image to a 64-dimensional descriptor. At each encoder scale, a residually gated FiLM adapter uses this descriptor to change the feature distribution. The resulting model is \model{}.
+
+{\revon The design question is whether the descriptor improves a compact model relative to a network with the same capacity and training. We address it with two kinds of evidence. The first is a saved checkpoint, evaluated in every inference mode; its training log is unavailable, so it cannot show how conditioning affects training. The second is a set of documented, matched training runs on a scene-disjoint split, which compares models with and without conditioning.
+
+This paper offers (i) an explicit description and analytic cost breakdown of the architecture; (ii) an evaluation of resized, native, and tiled inference using fidelity and perceptual metrics; (iii) matched retraining that controls for model capacity and tests a spatially varying descriptor; and (iv) an audit of scene overlap and checkpoint provenance. A state-of-the-art comparison is outside its scope.\par}
+
+\section{Related Work}
+\subsection{Restoration Backbones}
+Multi-stage progressive restoration (MPRNet) repeatedly refines image features across stages~\cite{mprnet}. NAFNet demonstrates that comparatively simple convolutional blocks and gating remain effective for restoration~\cite{nafnet}; IRNeXt revisits related architectural decisions~\cite{irnext}. On the transformer side, shifted-window attention is used by Swin Transformer and its image-restoration adaptation SwinIR~\cite{swin,swinir}. Restormer instead forms attention across channels and combines it with spatially local depthwise convolutions~\cite{restormer}. We retain that block structure but use fewer stages and blocks. Histoformer offers a different mechanism for long-range interaction by organizing features according to intensity~\cite{histoformer}.
+
+\subsection{Models for Multiple Weather Conditions}
+TransWeather places learnable weather-type queries inside a shared encoder--decoder~\cite{transweather}, whereas TANet uses several complementary attention patterns without an explicit weather classifier~\cite{tanet}. MOERL combines channel- and spatial-adjusting experts with reinforcement-learning-based routing~\cite{moerl}. Patch-based conditional diffusion reconstructs adverse-weather images through repeated sampling over overlapping regions~\cite{patchdiff}. CyclicPrompt updates degradation prompts using an intermediate restored image~\cite{cyclicprompt}; WeatherRemover studies compressed-key attention and gated feed-forward layers~\cite{weatherremover}; WTNet considers domain adaptation at test time~\cite{wtnet}. These methods solve different practical problems and were not rerun under our local protocol.
+
+\subsection{Conditioning and Architectural Attribution}
+Feature-wise linear modulation predicts channel-wise scaling and shifting from a conditioning vector~\cite{film}. \rev{Spatial feature transform layers extend this idea by predicting a separate scale and shift at each position~\cite{sft}; Section~\ref{sec:matched} tests a similar spatially varying variant.} AirNet learns degradation representations through contrastive objectives~\cite{airnet}, while PromptIR inserts prompt features into the decoder~\cite{promptir}. MWFormer is a particularly relevant reference: its degradation-aware formulation uses Gram-statistic embeddings, contrastive learning, hypernetwork-generated weights, and feature recalibration~\cite{mwformer}. In contrast, \model{} uses global pooling after two convolutions and applies the result only through FiLM, \rev{without hypernetworks or contrastive losses}. The bottleneck channel--spatial module follows the order used by CBAM, with the channel-pooling variation noted in Section~\ref{sec:bottleneck}~\cite{cbam}.
+
+These mechanisms have substantial prior art. Table~\ref{tab:provenance} states what is inherited and what is specific to the implementation examined here. Because the backbone is smaller than standard Restormer---which uses four levels with $(4,6,6,8)$ blocks and refinement layers---a full-model comparison would confound capacity with conditioning~\cite{restormer}.
+
+\begin{table*}[!t]
+\centering\footnotesize
+\caption{Design Provenance and Evidence}
+\label{tab:provenance}
+\begin{tabular}{@{}L{3.1cm}L{3.2cm}L{6.0cm}L{4.4cm}@{}}
+\toprule
+Component & Basis & Implementation examined here & \rev{Evidence}\\
+\midrule
+MDTA, GDFN, normalization & Restormer~\cite{restormer} & Heads $(1,2,4)$; GDFN expansion 2.66 in the balanced preset & Inherited blocks\\
+Descriptor & AirNet, MWFormer~\cite{airnet,mwformer} & Two convolutions and global average pooling to 64 features & \rev{Global and spatial versions compared (Table~\ref{tab:matched})}\\
+Conditioning & FiLM, MWFormer~\cite{mwformer,film} & Scale and shift at three encoder stages; residual scalar gates & \rev{Matched retraining (Table~\ref{tab:matched})}\\
+Bottleneck attention & CBAM~\cite{cbam} & Average-pooled channel gate followed by a $7\times7$ spatial gate & Effect not isolated\\
+Residual head & Common residual design & Zero-initialized output convolution & Identity mapping at initialization\\
+Three-level topology & Restormer~\cite{restormer} & Widths $C,2C,4C$; fast, balanced, and quality presets & Reduced backbone\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[!t]
+\centering
+\resizebox{\textwidth}{!}{\input{fig_arch}}
+\caption{\rev{\model{} architecture. The degradation encoder (green) summarizes the input as one descriptor $t_d$, which drives a FiLM adapter before each encoder stage. Two skip connections join the encoder to the decoder, and the predicted correction is added to the input. The auxiliary classifier is used only during training.}}
+\label{fig:arch}
+\end{figure*}
+
+\section{Method}
+\subsection{Reconstruction and Network Layout}
+Let $I_d\in[0,1]^{3\times H\times W}$ denote a degraded RGB image and $I_c$ its paired clean target. The network predicts a correction rather than a complete replacement image:
+\begin{align}
+\hat I_c&=I_d+R_\theta(I_d;t_d),\\
+t_d&=E_\phi(I_d)\in\mathbb R^{64}.
+\end{align}
+The reconstruction head's final convolution is initialized to zero; before learning, the predicted image therefore equals the input. Two stride-2 downsampling operations require the working spatial dimensions to be divisible by four. An explicit weather label is unnecessary at inference.
+
+A $3\times3$ convolution projects RGB values to $C$ feature channels. The encoder uses widths $C$, $2C$, and $4C$, at resolutions $H\times W$, $H/2\times W/2$, and $H/4\times W/4$. Each stage modulates its incoming features before applying the Restormer blocks. A $4\times4$, stride-2 convolution performs downsampling. After the third encoder stage, channel--spatial attention produces the bottleneck representation $B$.
+
+The decoder upsamples twice using $2\times2$ transposed convolutions followed by channel-wise normalization, concatenates the appropriate encoder skips, and reduces concatenated channels with $1\times1$ convolutions. Its two stages repeat the encoder's second- and first-stage block counts, respectively. A $3\times3$ convolution, LeakyReLU, and a final zero-initialized $3\times3$ layer predict the residual. Fig.~\ref{fig:arch} shows the descriptor, conditioned encoder, skip links, and reconstruction path, \rev{and Fig.~\ref{fig:modules} details the main modules}.
+
+\subsection{Descriptor and Auxiliary Head}\label{sec:descriptor}
+The descriptor encoder applies a $3\times3$ convolution ($3\to32$), LeakyReLU with slope 0.2, a stride-2 $3\times3$ convolution ($32\to64$), and another LeakyReLU. Global average pooling (GAP) then collapses the spatial dimensions:
+\begin{equation}
+t_d=\operatorname{GAP}(\phi_2(\phi_1(I_d))).
+\end{equation}
+
+{\revon GAP gives one vector per image, so $t_d$ cannot indicate where a degradation occurs. We retain it for three reasons. First, $t_d$ needs to summarize only image-level statistics; local artifacts are handled by the depthwise convolutions, skip connections, and spatial attention, which preserve spatial information. Second, GAP has no parameters and returns a vector of the same size for a training crop and a full image. Third, neither regional alternative that we tested helped: computing $t_d$ separately for each tile (Section~\ref{sec:modes}) or retraining with a spatial descriptor (Section~\ref{sec:matched}). The spatial variant averages the same features over $32\times32$-pixel cells. Each cell then predicts its own scale and shift, which are bilinearly interpolated to the feature resolution, with no added parameters.
+
+A small classifier is attached to the pooled descriptor during training: a 64-to-32 linear layer, ReLU, and $K$ output logits. In the matched runs, $K=3$ and the label is the source dataset inferred from the filename; the saved checkpoint has $K=2$. Classification affects the training objective but not the reconstruction path.\par}
+
+\subsection{Gated Feature Modulation}
+At encoder stage $s$, a learned linear map followed by LeakyReLU expands $t_d$ into a scale vector $\gamma_s$ and shift vector $\beta_s$, each with $C_s$ channels. With spatial broadcasting, modulation is
+\begin{align}
+[\gamma_s;\beta_s]&=\LReLU(W_st_d+b_s),\\
+F'_s&=F_s+\alpha_s(\gamma_s\odot F_s+\beta_s).
+\end{align}
+A scalar $\alpha_s$ is learned separately at each scale and initialized to zero. Thus, the effective scale is $1+\alpha_s\gamma_s$, and the effective shift is $\alpha_s\beta_s$. Initially the adapter is an identity mapping. This initialization also delays gradients through the modulation projections until the corresponding scalar leaves zero. Its optimization effect was not measured.
+
+\begin{figure*}[!t]
+\centering
+\resizebox{\textwidth}{!}{\input{fig_modules}}
+\caption{\rev{Main modules: (a) gated FiLM adapter, (b) Restormer block~\cite{restormer}, and (c) channel--spatial bottleneck attention. The gate $\alpha_s$ starts at zero, so each adapter is initially an identity mapping.}}
+\label{fig:modules}
+\end{figure*}
+
+\subsection{Restormer Blocks}
+Each block uses pre-normalization and residual connections:
+\begin{align}
+U&=F+\operatorname{MDTA}(\operatorname{LN}(F)),\\
+F'&=U+\operatorname{GDFN}(\operatorname{LN}(U)).
+\end{align}
+MDTA projects the input using pointwise and depthwise $3\times3$ convolutions to obtain $Q,K,V$. Within each of $h$ heads, each tensor is viewed as $d\times HW$ with $d=C/h$. Normalizing the query and key rows along the spatial axis gives
+\begin{align}
+A&=\operatorname{softmax}(\tau\hat Q\hat K^{\top})\in\mathbb R^{d\times d},\\
+O&=AV.
+\end{align}
+Here $\tau$ is a learned per-head temperature. Channel attention avoids storing an $HW\times HW$ matrix, although the surrounding convolutions still incur spatial cost. The GDFN module expands and depthwise-filters features, divides the expanded result into $X_1$ and $X_2$, and computes
+\begin{equation}
+\operatorname{GDFN}(F)=W_o\bigl(\operatorname{GELU}(X_1)\odot X_2\bigr).
+\end{equation}
+The balanced and quality settings use an expansion factor of 2.66, while the fast setting uses 2.0.
+
+\subsection{Channel--Spatial Bottleneck Attention}\label{sec:bottleneck}
+Let $F^{(3)}$ contain $C_b=4C$ channels. A channel gate \rev{$M_c$} uses global average pooling, a two-layer pointwise projection with ReLU, and sigmoid activation. The hidden width is $C_b/4$. After channel reweighting, spatial weights are computed from the channel-wise mean and maximum maps:
+\begin{align}
+F_c&=M_c\odot F^{(3)},\\
+M_s&=\sigma\bigl(\operatorname{Conv}_{7\times7}[\operatorname{mean}_c(F_c);\operatorname{max}_c(F_c)]\bigr),\\
+B&=M_s\odot F_c.
+\end{align}
+This follows CBAM's channel-then-spatial sequence~\cite{cbam}, but the channel branch uses average pooling without a separate maximum-pooling branch. No matched removal experiment is available, so a quality gain cannot be assigned to this module alone.
+
+\subsection{Training Objective}\label{sec:loss}
+{\revon The matched runs minimize
+\begin{equation}
+\begin{split}
+\mathcal L={}&\mathcal L_{\rm Charb}+0.05\mathcal L_{\rm Edge}+0.10\mathcal L_{\rm FFT}\\
+&+0.15\mathcal L_{\rm SSIM}+0.02\mathcal L_{\rm CE}.
+\end{split}\label{eq:loss}
+\end{equation}
+The Charbonnier term uses $\epsilon=10^{-3}$, the edge term compares horizontal and vertical Sobel responses per color channel, and the cross-entropy term applies only to conditioned models. This objective revises our earlier training script, most importantly in the Fourier and SSIM terms.
+
+\emph{Fourier loss and image size.} The source images differ in size, but the loss never sees a full image. Input and target are cropped at the same location to $128\times128$; if a side is shorter than the crop, both images are first enlarged with their aspect ratio preserved. Every FFT in training therefore has the same size. The transform is also orthonormal:
+\begin{equation}
+\mathcal L_{\rm FFT}=\frac{1}{|\Omega|}\sum_{k\in\Omega}\frac{\bigl|\,|\mathcal F(\hat I_c)_k|-|\mathcal F(I_c)_k|\,\bigr|}{\sqrt{H_pW_p}},
+\end{equation}
+where $\mathcal F$ is the unnormalized two-dimensional real FFT, $H_p\times W_p$ is the crop size, and $\Omega$ indexes all retained coefficients and channels. The factor $1/\sqrt{H_pW_p}$ compensates for the growth of unnormalized FFT magnitudes with crop size, which affected the earlier loss.
+
+\emph{Consistent SSIM.} The earlier script used a padded uniform $11\times11$ window for the loss, but evaluation used a Gaussian window. Training and evaluation now share one implementation~\cite{ssim}: an $11\times11$ Gaussian window with $\sigma=1.5$, evaluated at valid positions only. Section~\ref{sec:ssim} measures the effect of the window on the saved checkpoint's scores.\par}
+
+\subsection{Inference Modes}
+Three inference paths are implemented (Fig.~\ref{fig:modes}). In \emph{resized} mode, an input is reduced to $256\times256$, processed once, and resized back, potentially changing the aspect ratio during reconstruction. In \emph{native} mode, reflection padding to a multiple of eight precedes a single forward pass. In \emph{tiled} mode, overlapping $256\times256$ patches (overlap 32 pixels) share one descriptor extracted from the full image \rev{or use one descriptor per tile}, and a linear weight ramp blends the outputs. \rev{All modes are evaluated in Section~\ref{sec:modes}.}
+
+\begin{figure}[!t]
+\centering
+\resizebox{\columnwidth}{!}{\input{fig_modes}}
+\caption{\rev{The three inference modes, all evaluated in this paper.}}
+\label{fig:modes}
+\end{figure}
+
+\subsection{Parameter Count and Computational Cost}
+Table~\ref{tab:params} gives an implementation-level count for the balanced model, and Table~\ref{tab:presets} compares three presets. The counts include convolution, linear, and attention-matrix products but exclude normalization, activations, softmax, and interpolation; they are analytic estimates, not profiler measurements. The descriptor convolutions account for approximately 0.36~GMACs at $256\times256$. \rev{Together, the descriptor, FiLM adapters, and three-class head add 65,254 parameters, about 3.1\% of the model. The two-class checkpoint has 2,101,431 parameters.}
+
+\begin{table}[!t]
+\centering\footnotesize
+\caption{Balanced Preset Parameter Breakdown (\rev{$K=3$})}
+\label{tab:params}
+\begin{tabular}{@{}lr@{}}
+\toprule
+Module & Parameters\\
+\midrule
+Shallow convolution & 1,344\\
+Encoder blocks & 1,211,006\\
+Downsampling & 368,928\\
+Bottleneck attention & 18,771\\
+Upsampling and normalization & 92,592\\
+Skip reductions & 23,184\\
+Decoder blocks & 298,302\\
+Residual head & 22,083\\
+Three FiLM adapters & 43,683\\
+Descriptor encoder & 19,392\\
+Auxiliary classifier & \rev{2,179}\\
+\midrule
+Total & \rev{2,101,464}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!t]
+\centering\footnotesize
+\caption{Architecture Presets and Analytic MAC Estimates}
+\label{tab:presets}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+& & \multicolumn{2}{c}{GMACs}\\
+\cmidrule(l){3-4}
+Preset & Params (M) & $256\times256$ & $720\times480$\\
+\midrule
+Fast, $C{=}32$, $(1,1,1)$ & 0.573 & 6.91 & 36.4\\
+Balanced, $C{=}48$, $(2,2,2)$ & 2.101 & 27.06 & 142.7\\
+Quality, $C{=}64$, $(2,3,3)$ & 4.882 & 57.80 & 304.8\\
+\bottomrule
+\multicolumn{4}{@{}l}{Only the balanced preset was trained and timed.}
+\end{tabular}
+\end{table}
+
+\section{Data and Evaluation Protocol}
+\subsection{Dataset Provenance and Original Split}
+The local archive was obtained through a Google Drive link on a Carnegie Mellon University course-project page~\cite{cmu}. That page refers to an all-weather image collection used with TransWeather, whose published training composition comprises 9,000 Snow100K, 1,069 RainDrop, and 9,000 Outdoor-Rain images~\cite{transweather,desnow,raindrop,outdoorrain}. However, the course page mentions 17,069 pairs and the inspected archive contains 18,069. The discrepancy has not been reconciled. We therefore define all counts by the local files, rather than identifying the archive with an official dataset split. The course page also does not establish redistribution rights for its source datasets.
+
+\rev{The original project split contains 5,000 of these pairs: 4,000 for training, 500 for validation, and 500 for testing.} This selection is not representative sampling of the full archive, and no original selection manifest survives. \rev{The submitted version grouped test images by filename keywords. We now group them by the source dataset that each naming scheme indicates: 81 RainDrop, 140 Outdoor-Rain, and 279 Snow100K images. The former \emph{other} group mixed Outdoor-Rain with Snow100K images.}
+
+Although train, validation, and test filenames do not overlap, their clean image contents are not disjoint. \rev{Of the 500 test inputs, 124 share a pixel-identical clean target with a training input. Adding near-duplicate targets and shared Outdoor-Rain scene identifiers raises the number of affected test images to 182 (36.4\%).} Results of the saved checkpoint on this split should not be interpreted as independent scene-level generalization.
+
+\subsection{Scene-Disjoint Split and Matched Retraining}\label{sec:protocol}
+{\revon For retraining, we kept the same 500 test images and rebuilt the other partitions from the full archive. Images were linked into scenes by identical targets, near-identical targets (perceptual hash and color check), or a shared Outdoor-Rain scene identifier. Every image linked to a test scene was excluded, and no scene was shared by training and validation. The result is 12,767 training pairs (456 RainDrop, 3,690 Outdoor-Rain, 8,621 Snow100K) and 300 validation pairs (100 per source). Undetected near-duplicates may remain.
+
+Four variants were trained with the settings in Table~\ref{tab:training}: \emph{FiLM}, the proposed model; \emph{No conditioning}, with the descriptor and adapters removed; \emph{No conditioning, widened}, whose GDFN expansion is increased to match the FiLM parameter count within 0.1\%; and \emph{Spatial FiLM}, which uses the spatial descriptor of Section~\ref{sec:descriptor}. All variants use the same seed and the same sequence of training crops. The unconditioned variants have no descriptor and therefore no cross-entropy term.\par}
+
+\begin{table}[!t]
+\centering\footnotesize
+\revon
+\caption{\rev{Settings Shared by All Matched Training Runs}}
+\label{tab:training}
+\begin{tabular}{@{}L{1.9cm}L{6.1cm}@{}}
+\toprule
+Setting & Value\\
+\midrule
+Network & $C=48$, $N=(2,2,2)$, heads $(1,2,4)$\\
+Crop / batch & $128\times128$ / 6\\
+Schedule & 10,000 steps (about 4.7 epochs); 500-step warm-up, then cosine decay from $3\times10^{-4}$ to $10^{-6}$\\
+Optimizer & AdamW, weight decay $10^{-4}$ (none on gates), gradient clipping at 1.0\\
+Loss & Eq.~\eqref{eq:loss}, computed in FP32\\
+EMA / precision & Decay 0.999 / mixed-precision forward pass\\
+Augmentation & Random crop, horizontal flip\\
+Sampling & Source weights $\propto n^{-1/2}$ per image\\
+Selection & Best mean per-image validation PSNR ($256\times256$ center crops)\\
+Seed & 0 (single run per variant)\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table*}[!t]
+\centering\footnotesize
+\revon
+\setlength{\tabcolsep}{4.5pt}
+\caption{\rev{Saved Checkpoint on 500 Test Pairs: Inference Modes, Perceptual Metrics, and Resizing Controls (FP32)}}
+\label{tab:modes}
+\begin{tabular}{@{}lccccccrr@{}}
+\toprule
+Method / control & PSNR (dB)$\uparrow$ & SSIM$\uparrow$ & LPIPS$\downarrow$ & DISTS$\downarrow$ & Edge$\downarrow$ & $\Delta$PSNR vs.\ input [95\% CI] & Time (ms) & MiB\\
+\midrule
+Unchanged degraded input & 19.32 & 0.6955 & 0.3465 & 0.2260 & 0.1170 & -- & -- & --\\
+Resized, square $256\times256$ & 23.23 & 0.7191 & 0.3419 & 0.1975 & 0.1255 & $+3.91$ [3.51, 4.31] & 82.7 & 307\\
+Resized, aspect preserved, equal pixel count & 23.16 & 0.7146 & 0.3384 & 0.1964 & 0.1266 & $+3.83$ [3.45, 4.21] & 86.6 & 314\\
+Resized, aspect preserved, short side 256 & 24.23 & 0.7605 & 0.2669 & 0.1707 & 0.1111 & $+4.91$ [4.53, 5.29] & 124.2 & 454\\
+Native resolution & 27.63 & 0.8765 & 0.1144 & 0.0926 & 0.0671 & $+8.31$ [8.00, 8.63] & 424.5 & 1,550\\
+Tiled, shared descriptor & \textbf{27.81} & \textbf{0.8790} & 0.1112 & 0.0909 & \textbf{0.0664} & $+8.49$ [8.17, 8.80] & 647.9 & 317\\
+Tiled, per-tile descriptor & \textbf{27.81} & \textbf{0.8790} & \textbf{0.1109} & \textbf{0.0908} & \textbf{0.0664} & $+8.49$ [8.16, 8.81] & 649.5 & 317\\
+\midrule
+Clean target, square round trip & 28.03 & 0.8292 & 0.2254 & 0.1376 & 0.0983 & -- & -- & --\\
+Clean target, equal-pixel-count round trip & 28.07 & 0.8288 & 0.2206 & 0.1369 & 0.0978 & -- & -- & --\\
+Clean target, short-side-256 round trip & 29.31 & 0.8659 & 0.1612 & 0.1116 & 0.0825 & -- & -- & --\\
+\bottomrule
+\multicolumn{9}{@{}l}{Time and peak allocated GPU memory (MiB): one $720\times480$ image, 100 runs. Round-trip rows resize the clean target without any network.}
+\end{tabular}
+\end{table*}
+
+\subsection{Checkpoint, Controls, and Hardware}
+The evaluated file, \texttt{model\_best.pth}, has SHA-256 prefix \texttt{76c1054c7cee8d32}. It contains 155 state tensors but no recorded epoch, optimizer state, training configuration, or training log. Its dimensions identify the balanced setting $C=48$, $N=(2,2,2)$, with a two-output classifier. All tensors were loaded strictly. This check is consequential: a missed residual-head load could leave the zero-initialized last layer behaving as an apparent, but incorrect, identity restoration model.
+
+We processed all 500 test pairs using batch size one and FP32 arithmetic on an NVIDIA GeForce RTX 3050 Laptop GPU with Python 3.12.3, PyTorch 2.5.1+cu121, and OpenCV 4.11.0. TF32 and autocast were disabled \rev{except where FP16 is stated}. Targets were kept at their original resolution for scoring.
+
+\rev{Controls include the unchanged inputs and resize round trips, in which an image is resized down and back without the network. Applied to the clean target, the round trip measures the detail lost to resampling alone; it is a reference, not a strict upper bound. In conditioning interventions, we change the FiLM path of a trained network at inference, either disabling part of it or supplying another image's descriptor. Such interventions measure sensitivity and do not replace retraining.}
+
+\begin{table*}[!t]
+\centering\footnotesize
+\revon
+\caption{\rev{Matched Retraining on the Scene-Disjoint Split: Native Inference, 500 Test Pairs, One Seed (Preliminary)}}
+\label{tab:matched}
+\begin{tabular}{@{}lrcccccc@{}}
+\toprule
+Variant & Parameters & PSNR (dB)$\uparrow$ & SSIM$\uparrow$ & LPIPS$\downarrow$ & DISTS$\downarrow$ & Edge$\downarrow$ & FiLM minus variant, dB [95\% CI]\\
+\midrule
+FiLM (proposed) & 2,101,464 & \textbf{25.48} & \textbf{0.8401} & \textbf{0.1750} & \textbf{0.1297} & \textbf{0.0791} & --\\
+Spatial FiLM & 2,101,464 & 25.45 & 0.8378 & 0.1781 & 0.1317 & 0.0796 & $+0.03$ [$-0.03$, 0.10]\\
+No conditioning & 2,036,210 & 25.17 & 0.8369 & 0.1813 & 0.1325 & 0.0793 & $+0.31$ [0.22, 0.41]\\
+No conditioning, widened & 2,100,182 & 25.10 & 0.8342 & 0.1873 & 0.1377 & 0.0803 & $+0.38$ [0.29, 0.46]\\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Metrics and Statistical Intervals}
+For each RGB prediction $\hat I_c$ with original resolution $H\times W$, PSNR is calculated as
+\begin{equation}
+\operatorname{PSNR}=10\log_{10}\!\left(\frac{255^2}{\|\hat I_c-I_c\|_2^2/(3HW)}\right).
+\end{equation}
+Reported PSNR is the arithmetic mean of the per-image scores. \rev{SSIM uses the Gaussian window of Section~\ref{sec:loss}, averaged over RGB channels. To assess perceptual quality and fine detail, we add LPIPS with an AlexNet backbone~\cite{lpips}, DISTS~\cite{dists}, and the mean absolute difference between RGB Sobel responses (edge error). Lower values are better for all three.} For paired changes, we ran 2,000 image-bootstrap resamples with seed 42 \rev{and report 95\% confidence intervals (CIs)}. The resulting intervals reflect resampling of the selected images, not dependence among repeated scenes or uncertainty across training seeds.
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{qualitative.png}
+\caption{\rev{Test examples: median native PSNR gain for (a) RainDrop, (b) Outdoor-Rain, and (c) Snow100K, and (d) the largest PSNR loss under square resizing. Columns in a row show the same crop; PSNR is computed on the full image.}}
+\label{fig:qual}
+\end{figure*}
+
+\section{Results and Discussion}
+\subsection{Native and Tiled Inference}\label{sec:modes}
+{\revon Table~\ref{tab:modes} evaluates the saved checkpoint in every mode. Native inference reaches 27.63~dB and 0.8765 SSIM, a gain of 8.31~dB over the input (95\% CI 8.00--8.63). It improves PSNR on all 500 images, compared with 418 for square resizing, and exceeds square resizing by 4.41~dB (CI 4.15--4.66) with the same weights.
+
+The perceptual metrics show the cost of resizing most clearly. Square resizing leaves LPIPS almost unchanged from the input (0.3419 versus 0.3465) and increases the edge error, so weather is removed at the expense of fine detail. Native inference lowers LPIPS to 0.1144 and DISTS to 0.0926, and reduces the edge error from 0.1170 to 0.0671.
+
+Tiled inference scores slightly higher than native (+0.17~dB, CI 0.10--0.25). Using one descriptor per tile instead of one per image changes PSNR by only 0.002~dB (CI $-0.009$ to 0.014), which gives no evidence that this checkpoint benefits from regional descriptors.
+
+Table~\ref{tab:source} shows that native inference improves mean PSNR and SSIM for every source. The SSIM decreases previously reported for the rain, snow, and winter filename groups do not occur with native inference. On the 318 test images that share no detected scene with the original training split, native inference gains 7.44~dB (CI 7.10--7.76). This subset contains few Outdoor-Rain images, so the figure is not directly comparable with the full-set gain.\par}
+
+\begin{table}[!t]
+\centering\footnotesize
+\revon
+\setlength{\tabcolsep}{3.2pt}
+\caption{\rev{Saved Checkpoint by Source Dataset}}
+\label{tab:source}
+\begin{tabular}{@{}llcccr@{}}
+\toprule
+Source / $n$ & Mode & PSNR & SSIM & LPIPS & $\Delta$PSNR [95\% CI]\\
+\midrule
+RainDrop & Input & 20.30 & 0.7480 & 0.2484 & --\\
+/ 81 & Square & 22.59 & 0.6893 & 0.3871 & $+2.29$ [2.03, 2.56]\\
+& Native & 24.00 & 0.8072 & 0.1605 & $+3.70$ [3.34, 4.08]\\
+\midrule
+Outdoor-Rain & Input & 12.56 & 0.5404 & 0.5425 & --\\
+/ 140 & Square & 21.65 & 0.6944 & 0.3660 & $+9.10$ [8.63, 9.57]\\
+& Native & 24.20 & 0.8594 & 0.1329 & $+11.65$ [11.18, 12.14]\\
+\midrule
+Snow100K & Input & 22.43 & 0.7581 & 0.2766 & --\\
+/ 279 & Square & 24.20 & 0.7402 & 0.3167 & $+1.77$ [1.33, 2.20]\\
+& Native & 30.41 & 0.9053 & 0.0916 & $+7.98$ [7.67, 8.30]\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Square Resizing of Nonsquare Images}\label{sec:aspect}
+{\revon Only four of the 500 test images are square, so square resizing distorts almost all of them. To separate this distortion from the loss of resolution, we preserved the aspect ratio while keeping approximately the pixel count of $256\times256$. The result, 23.16~dB, is no better than square resizing (difference $-0.07$~dB, CI $-0.13$ to $-0.01$); SSIM is slightly lower and LPIPS slightly better. Setting the short side to 256 pixels also preserves the aspect ratio but uses more pixels, and reaches 24.23~dB. Low working resolution, rather than aspect distortion, is therefore the main cause of the loss. Even a perfectly clean image falls to 28.03~dB after the square round trip. Most test images have 4:3 or 3:2 aspect ratios, so stronger distortions were not tested.\par}
+
+\subsection{Effect of the SSIM Window}\label{sec:ssim}
+{\revon For the saved checkpoint, native SSIM is 0.8765 with the Gaussian window and 0.8802 with the uniform window, improving on the input by 0.181 and 0.195, respectively. The two definitions rank images almost identically (Spearman correlation 0.987), and both show native inference improving every filename group. The choice matters more for square resizing, where the gain is 0.024 (Gaussian) versus 0.058 (uniform). We therefore report the Gaussian definition throughout, and the matched runs also train with it.\par}
+
+\subsection{Matched Retraining: Conditioning Versus Capacity}\label{sec:matched}
+{\revon Table~\ref{tab:matched} compares the four retrained variants. FiLM scores 0.38~dB above the parameter-matched unconditioned model (CI 0.29--0.46), with higher PSNR on 71\% of images. Widening the unconditioned model did not improve it. The gap is 0.74~dB on Outdoor-Rain, 0.27~dB on Snow100K, and 0.14~dB on RainDrop.
+
+A second test shows why this gap should not be read as a benefit of modulation. Disabling all FiLM gates in the retrained FiLM model changes PSNR by only 0.001~dB (CI $-0.018$ to 0.020), and supplying another image's descriptor changes it by $-0.006$~dB (CI $-0.015$ to 0.002). After this short schedule, the model barely uses its FiLM path at inference. The gap must therefore arise during training, for example from the auxiliary loss, which only the conditioned variants receive, or from run-to-run variation, which one seed cannot measure. Capacity does not explain the gap in these runs, but neither is a benefit from conditioning established.
+
+Spatial FiLM does not improve on global FiLM: the PSNR difference is not distinguishable from zero ($-0.03$~dB, CI $-0.10$ to 0.03), and SSIM and LPIPS are slightly worse. We therefore keep the simpler GAP. This test is weak, however, because the FiLM path is barely used and a $128\times128$ crop contains only $4\times4$ descriptor cells.
+
+The retrained FiLM model scores 2.15~dB below the saved checkpoint, whose training differs and whose training scenes overlap the test set. Table~\ref{tab:matched} should be used only to compare its own rows.\par}
+
+\subsection{Alternative Modulation and Conditioning Sensitivity}\label{sec:sens}
+{\revon The spatial and unconditioned variants above are trained alternatives to global FiLM. Table~\ref{tab:sens} adds inference-time interventions on the saved checkpoint. Disabling FiLM lowers native PSNR by 0.78~dB. Retaining only the scale term lowers it by 0.19~dB, whereas retaining only the shift term lowers it by 0.80~dB, so scaling carries most of the effect. Supplying another image's descriptor costs only 0.21~dB. The checkpoint thus depends on its FiLM path, but much of the path's effect appears to be a learned adjustment shared across images rather than a response to the particular input. The short retrained run does not show even this dependence (Section~\ref{sec:matched}). FiLM's effectiveness relative to other methods is therefore still open, and retrained comparisons with ungated FiLM, conditional normalization, and feature concatenation remain to be done.\par}
+
+\begin{table}[!t]
+\centering\footnotesize
+\revon
+\caption{\rev{Conditioning Interventions on the Saved Checkpoint (Native Inference)}}
+\label{tab:sens}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Intervention & PSNR & SSIM & $\Delta$PSNR [95\% CI]\\
+\midrule
+None (intact) & 27.63 & 0.8765 & --\\
+All FiLM gates off & 26.85 & 0.8707 & $-0.78$ [$-0.92$, $-0.66$]\\
+Scale only & 27.44 & 0.8748 & $-0.19$ [$-0.25$, $-0.14$]\\
+Shift only & 26.83 & 0.8709 & $-0.80$ [$-0.95$, $-0.67$]\\
+Another image's descriptor & 27.42 & 0.8757 & $-0.21$ [$-0.28$, $-0.16$]\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Visual Inspection}
+{\revon Fig.~\ref{fig:qual} shows the example with the median native PSNR gain for each source, together with the worst case of square resizing. In that worst case the input is already nearly clean (37.96~dB): square resizing reduces it to 26.66~dB, whereas native inference gives 38.45~dB. The native outputs retain sharper edges and texture. The smallest native gain on any image is 0.33~dB.\par}
+
+\subsection{Timing and Memory}
+Timing used ten warm-up iterations and 100 synchronized wall-clock repetitions on a fixed $720\times480$ input. \rev{It includes preprocessing, data transfer, inference, and postprocessing, but excludes disk access and metric computation. In FP32, resized inference takes 82.7~ms, native 424.5~ms, and tiled 647.9~ms (Table~\ref{tab:modes}). Tiling is the slowest mode but needs only 317~MiB, about one-fifth of native memory. With FP16 autocast, the times fall to 55.6, 225.3, and 347.4~ms, and mean PSNR changes by less than 0.01~dB in the two modes checked (resized and native). Even the FP16 forward pass at $256\times256$ takes 48.0~ms, so no tested setting reaches the 33.33~ms budget for 30~frames/s. An earlier RTX~A4000 observation is omitted because its device and weights were not logged.}
+
+
+\subsection{Published-Method Context}
+Table~\ref{tab:published} reproduces representative standard-test-set metrics as quoted by MOERL~\cite{moerl}; Table~\ref{tab:compute} provides a separate model-size comparison. We did not evaluate \model{} on the official Snow100K-L, Outdoor-Rain, or RainDrop test sets. \rev{Our local scores are therefore \emph{not} comparable to those in Table~\ref{tab:published}:} data composition, training histories, and evaluation procedures differ. The analytic cost estimates are also not guaranteed to use the same operator-counting conventions as the published results.
+
+Relative to the cited Restormer configuration, the balanced model has approximately 8\% as many parameters and 19\% as many estimated MACs. This substantiates the term \emph{compact}, but it does not prove a speed advantage. Hardware, precision, implementation, kernel selection, and data movement can dominate a nominal operations comparison.
+
+\begin{table}[!t]
+\centering\footnotesize
+\caption{PSNR / SSIM Cited in MOERL~\cite{moerl}; Not Measured on Our Local Split}
+\label{tab:published}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+Model & Snow100K-L & Outdoor-Rain & RainDrop\\
+\midrule
+Restormer & 30.36/.9068 & 30.03/.9215 & 32.18/.9408\\
+TransWeather & 29.31/.8879 & 28.83/.9000 & 30.17/.9157\\
+Histoformer & 32.16/.9261 & 32.08/.9389 & 33.06/.9441\\
+MOERL & 32.98/.9412 & 32.70/.9428 & 33.21/.9450\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{table}[!t]
+\centering\footnotesize
+\caption{Computational Context at $256\times256$}
+\label{tab:compute}
+\begin{tabular}{@{}lrrl@{}}
+\toprule
+Model & Params (M) & GMACs & Source\\
+\midrule
+Restormer & 26.10 & 140.99 & \cite{moerl}\\
+Histoformer & 16.92 & 96.99 & \cite{moerl}\\
+MOERL & 12.52 & 67.86 & \cite{moerl}\\
+\model{} & 2.101 & 27.06 & analytic\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Limitations and Status of Controlled Studies}\label{sec:limits}
+{\revon Table~\ref{tab:studies} updates the controlled studies proposed in the submitted version. The main remaining limits are the single seed and short schedule of the matched runs, the unknown training history of the saved checkpoint and its scene overlap with the test set, and the absence of results on official test sets. PSNR, SSIM, and perceptual distances also do not by themselves establish improvements for recognition, navigation, or other downstream uses.\par}
+
+\begin{table}[!t]
+\centering\footnotesize
+\revon
+\caption{\rev{Status of Controlled Studies}}
+\label{tab:studies}
+\begin{tabular}{@{}cL{4.8cm}L{2.5cm}@{}}
+\toprule
+ID & Study & Status\\
+\midrule
+A1 & Remove descriptor and FiLM & Done, one seed\\
+A2 & Widen A1 to match parameters & Done, one seed\\
+A3 & Drop auxiliary cross-entropy & Open\\
+A4 & Remove bottleneck attention & Open\\
+A5 & Ungated or one-stage FiLM & Open\\
+A6 & Use another image's descriptor & Done at inference\\
+A7 & Spatially varying descriptor & Done, one seed\\
+B1 & Scene-disjoint retraining & Done, one seed\\
+B2 & Multiple seeds, matched baselines & Open\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\section{Conclusion and Future Work}
+{\revon We examined \model{}, a compact restoration network with 2.10~million parameters that conditions its encoder on a global image descriptor through gated FiLM. On 500 local pairs, the saved checkpoint gains 8.31~dB PSNR over the degraded inputs at native resolution and improves every mean fidelity and perceptual metric, whereas square resizing gains only 3.91~dB and loses fine detail. Native or tiled inference should therefore be preferred when latency permits. In matched scene-disjoint retraining with one seed and a short schedule, the conditioned network scored 0.38~dB above a parameter-matched unconditioned one, but this gap did not depend on FiLM at inference, and a spatially varying descriptor gave no further gain; a benefit from conditioning therefore remains unproven. Future work will repeat the runs with several seeds and a longer schedule, separate the auxiliary loss from conditioning, compare FiLM with further retrained modulation methods, and evaluate the model on official test sets and downstream vision tasks.\par}
+
+\input{refs}
+\end{document}
